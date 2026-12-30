@@ -1,6 +1,23 @@
-import numpy as np
 import xarray as xr
 import yaml
+
+
+def _validate_slice(section_name: str, stretch: slice) -> None:
+    """Validate that a section slice has ordered, non-None start and stop bounds."""
+    if not isinstance(stretch, slice):
+        raise TypeError(
+            f"Section {section_name!r} entries must be slice objects, "
+            f"got {type(stretch).__name__}"
+        )
+    if stretch.start is None or stretch.stop is None:
+        raise ValueError(
+            f"Section {section_name!r} slice {stretch}: "
+            "both start and stop endpoints are required"
+        )
+    if not (stretch.start <= stretch.stop):
+        raise ValueError(
+            f"Section {section_name!r} slice {stretch}: start must be <= stop"
+        )
 
 
 def set_sections(ds: xr.Dataset, sections: dict[str, list[slice]]):
@@ -11,14 +28,25 @@ def set_matching_sections(ds: xr.Dataset, matching_sections: dict[str, list[slic
     ds.attrs["_matching_sections"] = yaml.dump(matching_sections)
 
 
-def validate_no_overlapping_sections(sections: dict[str, list[slice]]):
+def validate_no_overlapping_sections(
+    sections: dict[str, list[slice]],
+    x_coords: xr.DataArray | None = None,
+):
     """Check if the sections do not overlap.
+
+    When ``x_coords`` is provided, touching slice boundaries (``stop_i == start_{i+1}``)
+    are also rejected whenever a coordinate in ``x_coords`` falls on the shared
+    boundary, preventing right-inclusive xarray selection from double-counting
+    that coordinate.
 
     Parameters
     ----------
     sections : dict[str, list[slice]]
         The keys of the dictionary are the names of the sections.
         The values are lists of slice objects.
+    x_coords : xr.DataArray, optional
+        The ``x`` coordinate array used to detect boundary coordinates shared
+        between touching slices under xarray's right-inclusive selection.
 
     Returns:
     --------
@@ -27,29 +55,49 @@ def validate_no_overlapping_sections(sections: dict[str, list[slice]]):
     Raises:
     ------
     AssertionError
-        If the sections overlap.
+        If the sections overlap or share any coordinate in ``x_coords``.
+    TypeError
+        If any stretch is not a slice object.
+    ValueError
+        If any slice has missing endpoints or ``start > stop``.
     """
-    all_stretches = list()
+    all_stretches: list[slice] = []
 
     for k, v in sections.items():
         for vi in v:
+            _validate_slice(k, vi)
             all_stretches.append(vi)
 
-    # Check for overlapping slices
-    all_start_stop = [[stretch.start, stretch.stop] for stretch in all_stretches]
-    isorted_start = np.argsort([i[0] for i in all_start_stop])
-    all_start_stop_startsort = [all_start_stop[i] for i in isorted_start]
-    all_start_stop_startsort_flat = sum(all_start_stop_startsort, [])  # type: ignore
-    assert all_start_stop_startsort_flat == sorted(
-        all_start_stop_startsort_flat
-    ), "Sections contains overlapping stretches"
+    all_start_stop = sorted(
+        ((stretch.start, stretch.stop) for stretch in all_stretches),
+        key=lambda pair: (pair[0], pair[1]),
+    )
+    for (start_a, stop_a), (start_b, stop_b) in zip(
+        all_start_stop[:-1], all_start_stop[1:]
+    ):
+        assert stop_a < start_b or (
+            stop_a == start_b and start_a < stop_a and start_b < stop_b
+        ), "Sections contain overlapping stretches"
+
+    if x_coords is not None:
+        seen_coords: set[float] = set()
+        for stretch in all_stretches:
+            selected = set(x_coords.sel(x=stretch).values.tolist())
+            overlap = seen_coords.intersection(selected)
+            assert not overlap, (
+                "Sections contain overlapping stretches sharing x-coordinates "
+                f"{sorted(overlap)}"
+            )
+            seen_coords.update(selected)
 
 
 def validate_sections_definition(sections: dict[str, list[slice]]):
-    """Check if the sections are defined correctly. The sections are defined
-    correctly if:
+    """Check if the sections are defined correctly.
+
+    The sections are defined correctly if:
         - The keys of the sections-dictionary are strings (assertion)
-        - The values of the sections-dictionary are lists (assertion).
+        - The values of the sections-dictionary are lists of slice objects
+          with non-None ``start <= stop`` bounds.
 
     Parameters
     ----------
@@ -64,28 +112,39 @@ def validate_sections_definition(sections: dict[str, list[slice]]):
     Raises:
     ------
     AssertionError
-        If the sections are not defined correctly.
+        If the sections dictionary structure is invalid.
+    TypeError
+        If any stretch entry is not a slice object.
+    ValueError
+        If any slice has missing endpoints or ``start > stop``.
     """
     assert isinstance(sections, dict)
 
     for k, v in sections.items():
         assert isinstance(k, str), (
-            "The keys of the " "sections-dictionary should " "be strings"
+            "The keys of the sections-dictionary should be strings"
         )
 
         assert isinstance(v, (list, tuple)), (
-            "The values of the sections-dictionary " "should be lists of slice objects."
+            "The values of the sections-dictionary should be lists of slice objects."
         )
+
+        for vi in v:
+            _validate_slice(k, vi)
 
 
 def validate_sections(ds: xr.Dataset, sections: dict[str, list[slice]]):
-    """Check if the sections are valid. The sections are valid if:
+    """Check if the sections are valid.
+
+    The sections are valid if:
         - The keys of the sections-dictionary refer to a valid timeserie
-            already stored in ds.data_vars (assertion)
-        - The values of the sections-dictionary are lists of slice objects.
-            (assertion)
-        - The slices are within the x-dimension (assertion)
-        - The slices do not overlap (assertion).
+          already stored in ds.data_vars (assertion)
+        - The values of the sections-dictionary are lists of slice objects
+          with non-None ``start <= stop`` bounds
+        - Each slice lies within ``[ds.x.min(), ds.x.max()]`` and selects at
+          least one coordinate along ``x``
+        - The slices do not overlap or share any coordinate in ``ds.x``
+          (assertion).
 
     Parameters
     ----------
@@ -103,10 +162,21 @@ def validate_sections(ds: xr.Dataset, sections: dict[str, list[slice]]):
     Raises:
     ------
     AssertionError
-        If the sections are not valid.
+        If the sections dictionary structure, data variables, or non-overlap
+        checks fail.
+    TypeError
+        If any stretch entry is not a slice object.
+    ValueError
+        If any slice has missing endpoints, ``start > stop``, or extends
+        outside ``[ds.x.min(), ds.x.max()]``.
     """
     validate_sections_definition(sections=sections)
-    validate_no_overlapping_sections(sections=sections)
+
+    if ds.x.size == 0:
+        raise ValueError("Dataset x-coordinate is empty")
+
+    x_min = float(ds.x.min())
+    x_max = float(ds.x.max())
 
     for k, v in sections.items():
         assert k in ds.data_vars, (
@@ -118,10 +188,16 @@ def validate_sections(ds: xr.Dataset, sections: dict[str, list[slice]]):
         )
 
         for vi in v:
+            if not (x_min <= vi.start and vi.stop <= x_max):
+                raise ValueError(
+                    f"Section {k!r} slice {vi} outside x-range [{x_min}, {x_max}]"
+                )
             assert ds.x.sel(x=vi).size > 0, (
                 f"Better define the {k} section. You tried {vi}, "
                 "which is not within the x-dimension"
             )
+
+    validate_no_overlapping_sections(sections=sections, x_coords=ds.x)
 
 
 def ufunc_per_section(

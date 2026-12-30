@@ -972,6 +972,8 @@ def suggest_cable_shift_double_ended(
     ds: xr.Dataset,
     irange: npt.NDArray[np.int_],
     plot_result: bool = True,
+    xmin: float = 1.0,
+    xmax: float = 150.0,
     **fig_kwargs,
 ) -> tuple[int, int]:
     """The cable length was initially configured during the DTS measurement.
@@ -1007,6 +1009,12 @@ def suggest_cable_shift_double_ended(
         lowest err1 and err2 are suggested as best shift options.
     plot_result : bool
         Plot the summed error as a function of the shift.
+    xmin : float, optional
+        Lower bound along the ``x`` coordinate (exclusive) for computing the
+        attenuation derivative objectives. Default is ``1.0``.
+    xmax : float, optional
+        Upper bound along the ``x`` coordinate (exclusive) for computing the
+        attenuation derivative objectives. Default is ``150.0``.
 
     Returns:
     --------
@@ -1014,13 +1022,29 @@ def suggest_cable_shift_double_ended(
         Suggested shift based on Err1
     ishift2: int
         Suggested shift based on Err2
+
+    Raises
+    ------
+    ValueError
+        If ``irange`` is empty, ``xmin >= xmax``, or no finite attenuation
+        derivative values fall within ``(xmin, xmax)``.
     """
-    err1 = []
-    err2 = []
+    if len(irange) == 0:
+        raise ValueError("irange must not be empty")
+    if not (xmin < xmax):
+        raise ValueError(f"xmin ({xmin}) must be < xmax ({xmax})")
+
+    err1: list[float] = []
+    err2: list[float] = []
+    nx = ds["x"].size
 
     for shift in irange:
         i_shift = int(shift)  # int() because iterating irange does not narrow type.
-        nx = ds["x"].size
+        if abs(i_shift) >= nx:
+            err1.append(np.inf)
+            err2.append(np.inf)
+            continue
+
         nx2 = nx - i_shift
         if i_shift < 0:
             # The cable was configured to be too long. There is too much data recorded.
@@ -1049,13 +1073,28 @@ def suggest_cable_shift_double_ended(
 
         att_dif1 = np.diff(att, n=1, axis=0)
         att_x_dif1 = 0.5 * x2[1:] + 0.5 * x2[:-1]
-        err1_mask = np.logical_and(att_x_dif1 > 1.0, att_x_dif1 < 150.0)
-        err1.append(np.nansum(np.abs(att_dif1[err1_mask])))
+        err1_mask = np.logical_and(att_x_dif1 > xmin, att_x_dif1 < xmax)
+        valid1 = att_dif1[err1_mask]
+        err1.append(
+            float(np.nansum(np.abs(valid1))) if np.any(np.isfinite(valid1)) else np.inf
+        )
 
         att_dif2 = np.diff(att, n=2, axis=0)
         att_x_dif2 = x2[1:-1]
-        err2_mask = np.logical_and(att_x_dif2 > 1.0, att_x_dif2 < 150.0)
-        err2.append(np.nansum(np.abs(att_dif2[err2_mask])))
+        err2_mask = np.logical_and(att_x_dif2 > xmin, att_x_dif2 < xmax)
+        valid2 = att_dif2[err2_mask]
+        err2.append(
+            float(np.nansum(np.abs(valid2))) if np.any(np.isfinite(valid2)) else np.inf
+        )
+
+    if not np.any(np.isfinite(err1)) or not np.any(np.isfinite(err2)):
+        x_min = float(ds["x"].min()) if nx > 0 else float("nan")
+        x_max = float(ds["x"].max()) if nx > 0 else float("nan")
+        raise ValueError(
+            f"No finite attenuation derivative values found in x-range "
+            f"({xmin}, {xmax}) (dataset x spans [{x_min}, {x_max}]). "
+            "Specify `xmin` and `xmax` covering the cable section of interest."
+        )
 
     # int() is required for typing.
     ishift1 = int(irange[np.argmin(err1, axis=0)])
