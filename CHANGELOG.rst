@@ -11,6 +11,12 @@ Added
 * Support for Python 3.13 and 3.14
 
 
+Fixed
+
+* Reject shared boundary coordinates, reversed, open-ended, non-slice, and out-of-range section slices in ``validate_sections`` and ``validate_no_overlapping_sections``.
+* Add ``xmin`` and ``xmax`` parameters to ``suggest_cable_shift_double_ended`` and raise ``ValueError`` when no finite attenuation derivatives fall in the selected x-range.
+
+
 Removed
 
 * Support for Python versions below 3.12.
